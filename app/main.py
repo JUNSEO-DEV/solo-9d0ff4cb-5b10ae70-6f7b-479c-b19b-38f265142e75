@@ -6,8 +6,8 @@ import base64
 import binascii
 from typing import Annotated, Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from .models import (
     AdvanceRequest,
@@ -21,6 +21,12 @@ from .models import (
     ImageSummary,
     LimitChangeResponse,
     ReceivedResponse,
+    RoundtripDemoRequest,
+    RoundtripDemoResult,
+    RoundtripDemoProbe,
+    RoundtripDemoRun,
+    RoundtripListResponse,
+    RoundtripView,
     SegmentLimitRequest,
     StateView,
     SyncSubmitRequest,
@@ -33,7 +39,28 @@ from .simulation import (
     MIN_SEGMENT_LIMIT,
     SEGMENT_HEADER_BYTES,
     LinkEngine,
+    RoundtripInProgressError,
 )
+
+DEFAULT_RT_REPLY = b"TC-RT-ACK"
+
+
+def _demo_roundtrip_request_bytes() -> bytes:
+    return b"TC-RT-REQ patrol-cam clock=0ms"
+
+
+def _demo_roundtrip_reply_bytes() -> bytes:
+    return b"TC-RT-ACK patrol-cam"
+
+
+def _demo_roundtrip_image() -> bytes:
+    lines = []
+    for i in range(1, 9):
+        lines.append(
+            f"PATROL-CAM-RT frame=0001 line={i:03d} "
+            f"payload={'ABCDEFGHIJ' * (i % 3 + 1)}"
+        )
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 DESCRIPTION = """
 巡检相机低速链路联调 API。
@@ -55,26 +82,61 @@ DESCRIPTION = """
 3. 新上限在下一次切分新段时生效；剩余图像字节按新上限续切。
 4. 接收机按实际收到的段头解析段序号与末段标志，拼齐且校验 SHA-256
    一致后才交付整幅图像。
-5. 所有时刻都是模拟时钟毫秒，`advance` 一次可推进任意毫秒。
+5. 所有时刻都是模拟时钟毫秒，`advance` 一次可推进任意毫秒；
+   同一操作序列无论把推进切成多大步长，收帧时刻完全一致。
 
-用 `/demo/run` 可一键复现“传输中途插入对时帧并改上限”的联调场景。
+**往返对时（/sync 的可选应答）**
+
+- `POST /sync` 增加可选 `reply_content_base64`（应答内容）与
+  `prepare_ms`（接收机准备时长，可为 0）。提供应答内容即为往返请求：
+  请求走上行对时队列；接收机**收齐整个请求**后开始准备，准备结束时
+  应答立即沿同一线路反向（`direction=down`）发回，所有帧一旦上线即发完。
+- 已有往返未完成时，新的往返请求返回 **409**；普通单向对时帧不带应答
+  字段，仍可随时入队。
+- 等待应答的准备空档里，单向对时帧按队列顺序优先发送；队首放不进空档
+  就留到应答之后。其余时间照常发图：正常图段放不下时可留空
+  （`gap_idle_ms`），也可在段开始时临时切短（帧上
+  `shortened_for_gap=true`）。空档长度恰好等于 `prepare_ms`，
+  调度按应答截止时刻做尺寸检查，因此应答永远准点上线。
+- `GET /roundtrips` 可查每次往返的两向帧上线/首末字节到达时刻、
+  `rtt_ms`（请求上线 → 应答收齐）、空档图段长度与空等时间。
+- `POST /demo/roundtrip` 一键复现“空档不足仍准点应答”并自带步长
+  不变性核对。用 `/demo/run` 可复现原有“中途插单向对时帧 + 改上限”场景。
 """
 
 app = FastAPI(
     title="Patrol Camera Low-Speed Link Integration API",
     description=DESCRIPTION,
-    version="1.0.0",
+    version="1.1.0",
     openapi_tags=[
         {"name": "link", "description": "链路状态与时钟推进"},
         {"name": "images", "description": "图像入队、交付查询"},
-        {"name": "sync", "description": "对时帧插入"},
+        {"name": "sync", "description": "单向对时帧与往返对时"},
         {"name": "config", "description": "图像分段上限"},
         {"name": "receive", "description": "接收机实际收到的字节与时刻"},
+        {"name": "roundtrip", "description": "往返对时会话与空档调度"},
         {"name": "demo", "description": "一键端到端联调演示"},
     ],
 )
 
 engine = LinkEngine()
+
+
+@app.exception_handler(RoundtripInProgressError)
+async def roundtrip_busy_handler(
+    _request: Request, exc: RoundtripInProgressError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": (
+                "已有往返对时未完成，拒绝新的往返请求；"
+                "不带应答内容的单向对时帧仍可入队。"
+            ),
+            "reason": "roundtrip_in_progress",
+            "active_roundtrip": exc.active_roundtrip,
+        },
+    )
 
 
 def _decode_base64(value: str, field_name: str) -> bytes:
@@ -130,7 +192,7 @@ def get_state() -> StateView:
     "/received",
     response_model=ReceivedResponse,
     tags=["receive"],
-    summary="实收字节与到达时刻",
+    summary="实收字节与到达时刻（含两向帧）",
 )
 def get_received(
     kind: Annotated[
@@ -141,10 +203,23 @@ def get_received(
         bool,
         Query(description="是否包含正在发送、尚未收完的帧。"),
     ] = True,
+    direction: Annotated[
+        Optional[str],
+        Query(
+            description=(
+                "按线路方向过滤：up=相机→接收机（图像段/单向对时/往返请求），"
+                "down=接收机→相机（往返应答）；缺省为两向全部。"
+            )
+        ),
+    ] = None,
 ) -> ReceivedResponse:
     if kind is not None and kind not in ("image", "sync"):
         raise HTTPException(status_code=422, detail="kind 只能是 image 或 sync。")
-    result = engine.get_received(kind=kind, include_sending=include_sending)
+    if direction is not None and direction not in ("up", "down"):
+        raise HTTPException(status_code=422, detail="direction 只能是 up 或 down。")
+    result = engine.get_received(
+        kind=kind, include_sending=include_sending, direction=direction
+    )
     return ReceivedResponse(**result)
 
 
@@ -200,24 +275,99 @@ def get_image(image_id: int) -> ImageDetail:
     return _image_detail(image_id)
 
 
-@app.post(
-    "/sync",
-    response_model=SyncSubmitResponse,
-    status_code=201,
-    tags=["sync"],
-    summary="插入对时帧（可在图像传输中途插入）",
-)
-def submit_sync(request: SyncSubmitRequest) -> SyncSubmitResponse:
+def _submit_sync_impl(request: SyncSubmitRequest) -> SyncSubmitResponse:
     content = _decode_base64(request.content_base64, "content_base64")
     if not content:
         raise HTTPException(status_code=422, detail="对时帧内容不能为空。")
     if len(content) > MAX_SYNC_BYTES:
         raise HTTPException(
             status_code=422,
-            detail=f"对时帧最大 {MAX_SYNC_BYTES} 字节。",
+            detail=f"对时请求帧最大 {MAX_SYNC_BYTES} 字节。",
         )
-    result = engine.submit_sync(content=content, note=request.note)
+
+    reply_content: Optional[bytes] = None
+    if request.reply_content_base64 is not None:
+        reply_content = _decode_base64(
+            request.reply_content_base64, "reply_content_base64"
+        )
+        if not reply_content:
+            raise HTTPException(status_code=422, detail="应答内容不能为空。")
+        if len(reply_content) > MAX_SYNC_BYTES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"应答内容最大 {MAX_SYNC_BYTES} 字节。",
+            )
+    elif request.roundtrip is True:
+        # Explicit roundtrip flag without reply payload: use a fixed ACK so
+        # the /docs form can try a round trip with minimal input.
+        reply_content = DEFAULT_RT_REPLY
+
+    result = engine.submit_sync(
+        content=content,
+        note=request.note,
+        reply_content=reply_content,
+        prepare_ms=request.prepare_ms,
+    )
     return SyncSubmitResponse(**result)
+
+
+@app.post(
+    "/sync",
+    response_model=SyncSubmitResponse,
+    status_code=201,
+    tags=["sync"],
+    summary="插入对时帧；带应答内容时发起往返对时",
+)
+def submit_sync(request: SyncSubmitRequest) -> SyncSubmitResponse:
+    return _submit_sync_impl(request)
+
+
+@app.post(
+    "/roundtrips",
+    response_model=SyncSubmitResponse,
+    status_code=201,
+    tags=["roundtrip"],
+    summary="发起往返对时（/sync 的往返别名，请求体相同）",
+)
+def create_roundtrip(request: SyncSubmitRequest) -> SyncSubmitResponse:
+    return _submit_sync_impl(request)
+
+
+@app.post(
+    "/sync/roundtrip",
+    response_model=SyncSubmitResponse,
+    status_code=201,
+    tags=["roundtrip"],
+    summary="发起往返对时（/sync 的兼容别名，请求体相同）",
+)
+def submit_sync_roundtrip(request: SyncSubmitRequest) -> SyncSubmitResponse:
+    return _submit_sync_impl(request)
+
+
+@app.get(
+    "/roundtrips",
+    response_model=RoundtripListResponse,
+    tags=["roundtrip"],
+    summary="列出全部往返对时会话及两向时刻/空档指标",
+)
+def list_roundtrips() -> RoundtripListResponse:
+    return RoundtripListResponse(
+        clock_ms=engine.get_state()["clock_ms"],
+        roundtrips=[RoundtripView(**rt) for rt in engine.get_roundtrips()],
+    )
+
+
+@app.get(
+    "/roundtrips/{rt_id}",
+    response_model=RoundtripView,
+    tags=["roundtrip"],
+    summary="单个往返会话明细（RTT、两向帧时刻、空档图段与空等）",
+)
+def get_roundtrip(rt_id: int) -> RoundtripView:
+    rt = engine.get_roundtrip(rt_id)
+    if rt is None:
+        raise HTTPException(status_code=404, detail="往返对时会话不存在。")
+    return RoundtripView(**rt)
 
 
 @app.post(
@@ -450,5 +600,317 @@ def run_demo(request: DemoRunRequest) -> DemoResult:
         image=ImageDetail(**detail),
         sync_frames=sync_frames,
         received_summary=checks,
+        state=_state(),
+    )
+
+
+# ------------------------------------------------------------- roundtrip demo
+def _canonical_timeline(eng: LinkEngine) -> list[tuple[Any, ...]]:
+    """Chunk-independent fingerprint of every frame's scheduling facts."""
+    return [
+        (
+            f.frame_id,
+            f.kind,
+            f.direction,
+            f.frame_role,
+            f.started_ms,
+            f.first_byte_arrival_ms,
+            f.last_byte_arrival_ms,
+            f.completed_ms,
+            f.wire_bytes,
+            f.content_bytes,
+            f.shortened_for_gap,
+            f.gap_rt_id,
+        )
+        for f in eng.frames
+    ]
+
+
+def _run_rt_script(
+    eng: LinkEngine,
+    *,
+    image: bytes,
+    limit: int,
+    advance_before_ms: int,
+    request_payload: bytes,
+    reply_payload: bytes,
+    prepare_ms: int,
+    drain_ms: int,
+    chunk_ms: Optional[int] = None,
+) -> tuple[dict[str, Any], list[tuple[Any, ...]], dict[str, Any]]:
+    """Run the fixed round-trip scenario on ``eng``.
+
+    With ``chunk_ms`` set, every ``advance(n)`` is split into chunk-sized
+    steps so callers can prove slice-invariance of the event timeline.
+    """
+    eng.reset()
+    eng.change_segment_limit(limit)
+    image_sub = eng.submit_image(name="patrol-roundtrip", content=image)
+
+    def advance(n: int) -> None:
+        if chunk_ms and chunk_ms > 0:
+            done = 0
+            while done < n:
+                step = min(chunk_ms, n - done)
+                eng.advance(step)
+                done += step
+        else:
+            eng.advance(n)
+
+    if advance_before_ms:
+        advance(advance_before_ms)
+
+    sub = eng.submit_sync(
+        content=request_payload,
+        note="roundtrip request",
+        reply_content=reply_payload,
+        prepare_ms=prepare_ms,
+    )
+    advance(drain_ms)
+
+    rt = eng.get_roundtrip(sub["roundtrip_id"])
+    assert rt is not None
+    image_detail = eng.get_image(image_sub["image_id"])
+    return rt, _canonical_timeline(eng), {"image": image_detail}
+
+
+def _rt_checks(
+    rt: dict[str, Any],
+    *,
+    request_payload: bytes,
+    reply_payload: bytes,
+    prepare_ms: int,
+    image_detail: Optional[dict[str, Any]],
+    expect_gap: Optional[str] = None,
+) -> dict[str, Any]:
+    req = rt.get("request") or {}
+    rep = rt.get("reply") or {}
+    w_req = len(request_payload)
+    w_rep = len(reply_payload)
+    reply_deadline = (
+        rt["request_last_byte_arrival_ms"] + prepare_ms
+        if rt["request_last_byte_arrival_ms"] is not None
+        else None
+    )
+    punctual = rt["reply_started_ms"] == reply_deadline
+    rtt_expected = w_req + prepare_ms + w_rep
+    rtt_ok = rt["rtt_ms"] == rtt_expected
+    gap_frames = rt["gap_frames"]
+    gap_finish_before_reply = all(
+        f["completed_ms"] is not None
+        and rt["reply_started_ms"] is not None
+        and f["completed_ms"] <= rt["reply_started_ms"]
+        for f in gap_frames
+    )
+    request_payload_ok = (
+        req.get("payload_base64") == base64.b64encode(request_payload).decode()
+    )
+    reply_payload_ok = (
+        rep.get("payload_base64") == base64.b64encode(reply_payload).decode()
+    )
+    directions_ok = (
+        req.get("direction") == "up"
+        and req.get("frame_role") == "rt_request"
+        and rep.get("direction") == "down"
+        and rep.get("frame_role") == "rt_reply"
+    )
+    image_ok = bool(
+        image_detail is not None
+        and image_detail["status"] == "delivered"
+        and image_detail["verified"] is True
+        and image_detail["data_bytes_assembled"] == image_detail["original_bytes"]
+        and image_detail["received_sha256"] == image_detail["original_sha256"]
+    )
+    shortened = [f for f in rt["gap_image_segments"] if f["shortened_for_gap"]]
+    checks: dict[str, Any] = {
+        "session_done": rt["status"] == "done",
+        "reply_punctual": punctual,
+        "reply_started_ms": rt["reply_started_ms"],
+        "reply_deadline_ms": reply_deadline,
+        "rtt_ms": rt["rtt_ms"],
+        "rtt_expected_ms": rtt_expected,
+        "rtt_matches_breakdown": rtt_ok,
+        "request_direction_role_ok": directions_ok,
+        "request_payload_intact": request_payload_ok,
+        "reply_payload_intact": reply_payload_ok,
+        "gap_frames_finish_before_reply": gap_finish_before_reply,
+        "gap_frame_count": len(gap_frames),
+        "gap_image_segment_lengths": [
+            f["wire_bytes"] for f in rt["gap_image_segments"]
+        ],
+        "gap_shortened_segment_lengths": [f["wire_bytes"] for f in shortened],
+        "gap_idle_ms": rt["gap_idle_ms"],
+        "image_delivered_verified": image_ok,
+    }
+    if expect_gap == "shorten":
+        checks["expected_shortened_segment"] = bool(
+            shortened and shortened[0]["wire_bytes"] == prepare_ms
+        )
+        checks["expected_zero_gap_idle"] = rt["gap_idle_ms"] == 0
+        scenario_ok = bool(
+            checks["expected_shortened_segment"] and checks["expected_zero_gap_idle"]
+        )
+    elif expect_gap == "idle":
+        checks["expected_gap_idle_full_window"] = rt["gap_idle_ms"] == prepare_ms
+        checks["expected_no_gap_frames"] = len(gap_frames) == 0
+        scenario_ok = bool(
+            checks["expected_gap_idle_full_window"] and checks["expected_no_gap_frames"]
+        )
+    elif expect_gap == "zero":
+        checks["expected_zero_prepare_no_gap"] = (
+            prepare_ms == 0 and rt["gap_idle_ms"] == 0 and len(gap_frames) == 0
+        )
+        scenario_ok = bool(checks["expected_zero_prepare_no_gap"])
+    else:
+        scenario_ok = True
+    checks["scenario_expectations_met"] = scenario_ok
+    checks["all_passed"] = bool(
+        checks["session_done"]
+        and punctual
+        and rtt_ok
+        and directions_ok
+        and request_payload_ok
+        and reply_payload_ok
+        and gap_finish_before_reply
+        and image_ok
+        and scenario_ok
+    )
+    return checks
+
+
+@app.post(
+    "/demo/roundtrip",
+    response_model=RoundtripDemoResult,
+    tags=["demo"],
+    summary="一键演示：发图中往返对时，空档不足仍准点应答（含步长不变性核对）",
+)
+def run_roundtrip_demo(request: RoundtripDemoRequest) -> RoundtripDemoResult:
+    if request.image_base64:
+        image = _decode_base64(request.image_base64, "image_base64")
+    else:
+        image = _demo_roundtrip_image()
+    if not image:
+        raise HTTPException(status_code=422, detail="图像内容不能为空。")
+    if len(image) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=422, detail=f"图像最大 {MAX_IMAGE_BYTES} 字节。")
+
+    request_payload = (
+        _decode_base64(request.request_content_base64, "request_content_base64")
+        if request.request_content_base64 is not None
+        else _demo_roundtrip_request_bytes()
+    )
+    reply_payload = (
+        _decode_base64(request.reply_content_base64, "reply_content_base64")
+        if request.reply_content_base64 is not None
+        else _demo_roundtrip_reply_bytes()
+    )
+    if not request_payload or len(request_payload) > MAX_SYNC_BYTES:
+        raise HTTPException(status_code=422, detail="往返请求内容需为 1..256 字节。")
+    if not reply_payload or len(reply_payload) > MAX_SYNC_BYTES:
+        raise HTTPException(status_code=422, detail="应答内容需为 1..256 字节。")
+
+    # Primary scenario on the process-wide engine (the same instance /state
+    # and /roundtrips afterwards), using coarse advance calls.
+    primary_rt, primary_timeline, primary_extra = _run_rt_script(
+        engine,
+        image=image,
+        limit=request.segment_limit,
+        advance_before_ms=request.advance_before_request_ms,
+        request_payload=request_payload,
+        reply_payload=reply_payload,
+        prepare_ms=request.prepare_ms,
+        drain_ms=request.drain_ms,
+    )
+    primary_checks = _rt_checks(
+        primary_rt,
+        request_payload=request_payload,
+        reply_payload=reply_payload,
+        prepare_ms=request.prepare_ms,
+        image_detail=primary_extra["image"],
+    )
+    primary_run = RoundtripDemoRun(
+        roundtrip=RoundtripView(**primary_rt), checks=primary_checks
+    )
+
+    # Built-in probes on throwaway engines: the three decisive gap cases.
+    probe_specs: list[tuple[str, int, Optional[str]]] = [
+        ("gap_too_small_for_normal_segment_shortens", 5, "shorten"),
+        ("gap_smaller_than_minimum_segment_idles", 1, "idle"),
+        ("zero_prepare_replies_immediately", 0, "zero"),
+    ]
+    probes: list[RoundtripDemoProbe] = []
+    for name, prepare_ms, expect in probe_specs:
+        probe_engine = LinkEngine()
+        rt, _timeline, extra = _run_rt_script(
+            probe_engine,
+            image=image,
+            limit=request.segment_limit,
+            advance_before_ms=request.advance_before_request_ms,
+            request_payload=request_payload,
+            reply_payload=reply_payload,
+            prepare_ms=prepare_ms,
+            drain_ms=request.drain_ms,
+        )
+        checks = _rt_checks(
+            rt,
+            request_payload=request_payload,
+            reply_payload=reply_payload,
+            prepare_ms=prepare_ms,
+            image_detail=extra["image"],
+            expect_gap=expect,
+        )
+        probes.append(
+            RoundtripDemoProbe(
+                name=name,
+                prepare_ms=prepare_ms,
+                ok=bool(checks["all_passed"]),
+                checks=checks,
+                roundtrip=RoundtripView(**rt),
+            )
+        )
+
+    # Slice-invariance: replay the exact primary script with 1 ms and 7 ms
+    # advance steps and compare the full frame timeline fingerprint.
+    invariance: dict[str, Any] = {
+        "chunk_steps_ms": [1, 7],
+        "compared_frames": len(primary_timeline),
+        "mismatched_chunk_steps_ms": [],
+        "identical": True,
+    }
+    for chunk in (1, 7):
+        chunk_engine = LinkEngine()
+        _rt, timeline_chunk, _extra = _run_rt_script(
+            chunk_engine,
+            image=image,
+            limit=request.segment_limit,
+            advance_before_ms=request.advance_before_request_ms,
+            request_payload=request_payload,
+            reply_payload=reply_payload,
+            prepare_ms=request.prepare_ms,
+            drain_ms=request.drain_ms,
+            chunk_ms=chunk,
+        )
+        if timeline_chunk != primary_timeline:
+            invariance["identical"] = False
+            invariance["mismatched_chunk_steps_ms"].append(chunk)
+
+    ok = bool(
+        primary_checks["all_passed"]
+        and all(probe.ok for probe in probes)
+        and invariance["identical"]
+    )
+    message = (
+        "往返对时在发图过程中完成：请求/应答两向时刻与 RTT 账目一致；"
+        "空档不足时图段临时切短或留空，应答均在准备结束的同一时刻准点上线；"
+        "1ms/7ms 碎步推进与大步推进的收帧时刻完全一致。"
+        if ok
+        else "往返演示未全部通过，请查看 primary/probes/invariance 明细。"
+    )
+    return RoundtripDemoResult(
+        ok=ok,
+        message=message,
+        primary=primary_run,
+        probes=probes,
+        invariance=invariance,
         state=_state(),
     )

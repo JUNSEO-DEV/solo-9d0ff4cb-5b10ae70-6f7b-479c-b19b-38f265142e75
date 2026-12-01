@@ -1,7 +1,13 @@
 """Deterministic low-speed link simulator.
 
 The simulated line transports exactly one byte per simulated millisecond.
-Two logical queues share the line:
+A single shared line carries frames in two directions:
+
+* ``up``   (camera -> receiver): image segments (each with a 2-byte header),
+  ordinary one-way time-sync frames, and round-trip sync *requests*;
+* ``down`` (receiver -> camera): round-trip sync *replies*.
+
+Two logical queues share the forward direction:
 
 * image segments (FIFO per image, FIFO across images), each carrying a
   2-byte segment header that is part of the on-wire segment length;
@@ -11,6 +17,30 @@ Two logical queues share the line:
 An image is cut into segments lazily, at the moment a segment starts.  This
 is what makes a segment-limit change apply to the *remaining* image bytes
 while the segment already on the wire finishes untouched.
+
+Round-trip sync (``submit_sync(..., reply_content=..., prepare_ms=...)``)
+adds a session on top of the same line:
+
+1. The request is an ordinary sync-queue frame (priority over images, FIFO
+   among sync frames).
+2. The receiver starts preparing only after the request's last byte arrives;
+   preparation lasts ``prepare_ms`` simulated milliseconds (0 is allowed).
+3. When preparation ends the reply is dispatched immediately, reverse along
+   the same line, and is sent to completion like every other frame.
+4. While a session is in its preparation window the forward scheduler packs
+   frames into the gap ``[request_last_arrival, reply_start)``.  Queued
+   one-way sync heads get priority in FIFO order when they wholly fit; a head
+   that cannot fit is deferred until after the reply.  Image segments fill
+   the remaining gap: a normal cut is used when it fits, otherwise the
+   segment may be cut short to fit (``shortened_for_gap``), and if even a
+   minimal 3-byte segment cannot fit the gap is left idle (``gap_idle_ms``).
+   Because every gap placement is size-checked against the absolute reply
+   deadline, the line is free exactly when the reply must go out: the reply
+   is always punctual, independent of how ``advance`` calls are chunked.
+
+At most one round-trip session may be outstanding; a second round-trip
+request is rejected with :class:`RoundtripInProgressError`, while ordinary
+one-way sync frames keep enqueuing.
 """
 
 from __future__ import annotations
@@ -30,6 +60,23 @@ MIN_SEGMENT_LIMIT = SEGMENT_HEADER_BYTES + 1  # header + at least one data byte
 MAX_SEGMENT_LIMIT = 4096
 MAX_IMAGE_BYTES = 32_768  # 15-bit sequence numbers: 0..32767
 MAX_SYNC_BYTES = 256
+MAX_PREPARE_MS = 10_000_000
+
+# Directions / frame roles.
+DIRECTION_UP = "up"      # camera -> receiver
+DIRECTION_DOWN = "down"  # receiver -> camera
+
+ROLE_IMAGE_SEGMENT = "image_segment"
+ROLE_ONEWAY_SYNC = "oneway_sync"
+ROLE_RT_REQUEST = "rt_request"
+ROLE_RT_REPLY = "rt_reply"
+
+# Round-trip session lifecycle.
+RT_STATUS_QUEUED = "queued"                # request still in the sync queue
+RT_STATUS_REQUEST_SENDING = "request_sending"
+RT_STATUS_PREPARING = "preparing"         # request fully received, preparing
+RT_STATUS_REPLY_SENDING = "reply_sending"
+RT_STATUS_DONE = "done"
 
 # 2-byte, big-endian header:
 #   bit 15      = LAST segment of the image
@@ -38,6 +85,17 @@ _HEADER_LAST_MASK = 0x8000
 _HEADER_SEQ_MASK = 0x7FFF
 
 _DEFAULT_LIMIT_FALLBACK = 22
+
+
+class RoundtripInProgressError(RuntimeError):
+    """Raised when a new round-trip request arrives while one is outstanding."""
+
+    def __init__(self, active_roundtrip: dict[str, Any]) -> None:
+        self.active_roundtrip = active_roundtrip
+        super().__init__(
+            "A round-trip sync is already in progress; new round-trip "
+            "requests are rejected until its reply is fully received."
+        )
 
 
 def _default_segment_limit() -> int:
@@ -71,6 +129,14 @@ class FrameRecord:
     first_byte_arrival_ms: Optional[int] = None
     last_byte_arrival_ms: Optional[int] = None
     completed_ms: Optional[int] = None
+    # Two-direction / round-trip metadata.  All legacy frames default to the
+    # forward direction and the plain roles, so old timelines are unchanged.
+    direction: str = DIRECTION_UP
+    frame_role: Optional[str] = None
+    rt_id: Optional[int] = None
+    gap_rt_id: Optional[int] = None
+    shortened_for_gap: bool = False
+    gap_deadline_ms: Optional[int] = None
 
     @property
     def completed(self) -> bool:
@@ -114,10 +180,39 @@ class SyncJob:
     frame_id: Optional[int] = None
     started_ms: Optional[int] = None
     completed_ms: Optional[int] = None
+    rt_id: Optional[int] = None  # set when this sync frame is an RT request
 
     @property
     def wire_bytes(self) -> int:
         return len(self.content)
+
+
+@dataclass
+class RoundTripSession:
+    """One round-trip sync exchange: request up, preparation, reply down."""
+
+    rt_id: int
+    sync_id: int
+    request_content: bytes
+    reply_content: bytes
+    prepare_ms: int
+    submitted_ms: int
+    enqueue_order: int
+    status: str = RT_STATUS_QUEUED
+    request_frame_id: Optional[int] = None
+    reply_frame_id: Optional[int] = None
+    request_started_ms: Optional[int] = None  # request 上线 (line acquire)
+    request_first_byte_arrival_ms: Optional[int] = None
+    request_last_byte_arrival_ms: Optional[int] = None
+    prepare_started_ms: Optional[int] = None  # == request last-byte arrival
+    prepare_ends_ms: Optional[int] = None
+    reply_started_ms: Optional[int] = None  # reply 上线, == prepare end
+    reply_first_byte_arrival_ms: Optional[int] = None
+    reply_last_byte_arrival_ms: Optional[int] = None
+    reply_completed_ms: Optional[int] = None
+    rtt_ms: Optional[int] = None  # request started -> reply fully received
+    gap_idle_ms: int = 0
+    gap_frame_ids: list[int] = field(default_factory=list)
 
 
 class LinkEngine:
@@ -142,11 +237,14 @@ class LinkEngine:
         self.sync_queue: deque[SyncJob] = deque()
         self.images: dict[int, ImageJob] = {}
         self.sync_jobs: dict[int, SyncJob] = {}
+        self.roundtrips: dict[int, RoundTripSession] = {}
+        self.active_rt_id: Optional[int] = None
         self.frames: list[FrameRecord] = []
         self.active: Optional[FrameRecord] = None
         self.total_bytes_received = 0
         self.next_image_id = 1
         self.next_sync_id = 1
+        self.next_rt_id = 1
         self.next_frame_id = 1
         self.next_enqueue_order = 1
 
@@ -186,12 +284,49 @@ class LinkEngine:
                 "clock_ms": self.clock_ms,
             }
 
-    def submit_sync(self, content: bytes, note: Optional[str] = None) -> dict[str, Any]:
+    def submit_sync(
+        self,
+        content: bytes,
+        note: Optional[str] = None,
+        reply_content: Optional[bytes] = None,
+        prepare_ms: int = 0,
+    ) -> dict[str, Any]:
+        """Enqueue a sync frame.
+
+        Without ``reply_content`` this is the legacy one-way sync frame.
+        With ``reply_content`` it opens a round-trip session: the request is
+        sent like any sync frame, the receiver prepares for ``prepare_ms``
+        and then sends ``reply_content`` back on the reverse direction.
+        """
         if not content:
             raise ValueError("sync frame content must not be empty")
         if len(content) > MAX_SYNC_BYTES:
             raise ValueError(f"sync frame content exceeds {MAX_SYNC_BYTES} bytes")
+        is_roundtrip = reply_content is not None
+        if is_roundtrip:
+            if not reply_content:
+                raise ValueError("round-trip reply content must not be empty")
+            if len(reply_content) > MAX_SYNC_BYTES:
+                raise ValueError(
+                    f"sync reply content exceeds {MAX_SYNC_BYTES} bytes"
+                )
+            if not isinstance(prepare_ms, int) or prepare_ms < 0:
+                raise ValueError("prepare_ms must be a non-negative integer")
+            if prepare_ms > MAX_PREPARE_MS:
+                raise ValueError(f"prepare_ms exceeds {MAX_PREPARE_MS}")
+
         with self._lock:
+            rt_id: Optional[int] = None
+            session: Optional[RoundTripSession] = None
+            if is_roundtrip:
+                active = self._active_roundtrip()
+                if active is not None:
+                    # Reject before allocating any id / queue slot / clock
+                    # change: the caller gets the active session report.
+                    raise RoundtripInProgressError(self._roundtrip_view(active))
+                rt_id = self.next_rt_id
+                self.next_rt_id += 1
+
             sync_id = self.next_sync_id
             self.next_sync_id += 1
             job = SyncJob(
@@ -200,10 +335,25 @@ class LinkEngine:
                 note=note,
                 submitted_ms=self.clock_ms,
                 enqueue_order=self.next_enqueue_order,
+                rt_id=rt_id,
             )
             self.next_enqueue_order += 1
             self.sync_queue.append(job)
             self.sync_jobs[sync_id] = job
+
+            if is_roundtrip and rt_id is not None and reply_content is not None:
+                session = RoundTripSession(
+                    rt_id=rt_id,
+                    sync_id=sync_id,
+                    request_content=content,
+                    reply_content=reply_content,
+                    prepare_ms=prepare_ms,
+                    submitted_ms=self.clock_ms,
+                    enqueue_order=job.enqueue_order,
+                )
+                self.roundtrips[rt_id] = session
+                self.active_rt_id = rt_id
+
             sync_ahead = len(self.sync_queue) + (
                 1 if self.active is not None and self.active.kind == "sync" else 0
             )
@@ -214,6 +364,14 @@ class LinkEngine:
                 "wire_bytes": job.wire_bytes,
                 "submitted_ms": job.submitted_ms,
                 "clock_ms": self.clock_ms,
+                "mode": "roundtrip" if is_roundtrip else "oneway",
+                "roundtrip_id": rt_id,
+                "rt_id": rt_id,
+                "prepare_ms": prepare_ms if is_roundtrip else 0,
+                "reply_wire_bytes": (
+                    len(reply_content) if is_roundtrip and reply_content else None
+                ),
+                "roundtrip_status": session.status if session is not None else None,
             }
 
     # ----------------------------------------------------------- limit logic
@@ -277,11 +435,18 @@ class LinkEngine:
 
             while remaining > 0:
                 if self.active is None:
-                    if not self._start_next_frame():
-                        idle_ms += remaining
-                        self.clock_ms += remaining
-                        remaining = 0
-                        break
+                    # At a frame boundary: dispatch the next frame or burn
+                    # an idle interval (fully idle, or a gap kept empty so
+                    # the reverse reply can take the line exactly on time).
+                    kind, idle_burn, gap_rt = self._boundary_dispatch(remaining)
+                    if kind == "idle":
+                        step_idle = min(idle_burn, remaining)
+                        self.clock_ms += step_idle
+                        idle_ms += step_idle
+                        if gap_rt is not None:
+                            gap_rt.gap_idle_ms += step_idle
+                        remaining -= step_idle
+                        continue
 
                 frame = self.active
                 assert frame is not None
@@ -303,6 +468,14 @@ class LinkEngine:
                     if job is not None:
                         delivered.append(job)
 
+            roundtrips_completed = [
+                self._roundtrip_view(rt)
+                for rt in self.roundtrips.values()
+                if rt.status == RT_STATUS_DONE
+                and rt.reply_completed_ms is not None
+                and rt.reply_completed_ms > clock_before
+            ]
+
             return {
                 "requested_ms": ms,
                 "clock_before_ms": clock_before,
@@ -311,28 +484,111 @@ class LinkEngine:
                 "idle_ms": idle_ms,
                 "frames_completed": [self._frame_view(f) for f in completed],
                 "images_delivered": [self._image_summary(j) for j in delivered],
+                "roundtrips_completed": roundtrips_completed,
                 "state": self._state_view(),
             }
+
+    def _boundary_dispatch(
+        self, remaining: int
+    ) -> tuple[str, int, Optional[RoundTripSession]]:
+        """Decide the next action at a frame boundary.
+
+        Returns ``("frame", 0, None)`` when a frame was started (``self.active``
+        is set), or ``("idle", ms, session)`` asking the caller to advance the
+        clock by up to ``ms`` with the line empty.  ``session`` is the RT
+        session whose gap this idle time belongs to (``None`` for fully idle).
+        """
+        rt = self._active_roundtrip()
+        if rt is not None and rt.status == RT_STATUS_PREPARING:
+            return self._gap_dispatch(rt)
+        if self._start_next_frame():
+            return ("frame", 0, None)
+        # Nothing queued anywhere: burn the whole remaining budget as idle.
+        return ("idle", remaining, None)
+
+    def _gap_dispatch(
+        self, rt: RoundTripSession
+    ) -> tuple[str, int, Optional[RoundTripSession]]:
+        """Pack the preparation gap before the punctual reverse reply."""
+        deadline = rt.prepare_ends_ms
+        assert deadline is not None
+        gap = deadline - self.clock_ms
+
+        if gap <= 0:
+            # Preparation finished (or the gap was exactly consumed): the
+            # reply takes the reverse line immediately.
+            self._dispatch_reply(rt)
+            return ("frame", 0, None)
+
+        # Priority 1: queued one-way sync frames in FIFO order.  The head
+        # must fit wholly; if it does not, FIFO blocks the whole sync queue
+        # and it is deferred until after the reply.
+        if self.sync_queue:
+            head = self.sync_queue[0]
+            if head.wire_bytes <= gap:
+                self.sync_queue.popleft()
+                self._start_sync_job_frame(head, gap_rt=rt, deadline=deadline)
+                return ("frame", 0, None)
+
+        # Priority 2: image segments fill the rest of the gap.
+        if self.image_queue:
+            job = self.image_queue[0]
+            capacity = self.segment_limit - SEGMENT_HEADER_BYTES
+            want = min(capacity, job.original_bytes - job.offset)
+            if want <= 0:
+                # Defensive: an exhausted head should have been removed.
+                job.status = "error"
+                job.error = "image_exhausted_without_last_segment"
+                self.image_queue.popleft()
+                return self._gap_dispatch(rt)
+
+            normal_wire = SEGMENT_HEADER_BYTES + want
+            if normal_wire <= gap:
+                # Normal cut fits the gap exactly as the current limit says.
+                self._start_image_segment(
+                    job, want, gap_rt=rt, deadline=deadline, shortened=False
+                )
+                return ("frame", 0, None)
+
+            # The normal segment does not fit: temporarily cut it shorter so
+            # a legal segment (2-byte header + >= 1 data byte) fits.
+            short_data = gap - SEGMENT_HEADER_BYTES
+            if short_data >= 1:
+                take = min(want, short_data)
+                self._start_image_segment(
+                    job, take, gap_rt=rt, deadline=deadline, shortened=True
+                )
+                return ("frame", 0, None)
+
+            # The gap is smaller than a minimum segment (3 bytes): leave it
+            # empty and wait until the reply deadline.
+        return ("idle", gap, rt)
+
+    def _dispatch_reply(self, rt: RoundTripSession) -> None:
+        frame_id = self._new_frame_id()
+        frame = FrameRecord(
+            frame_id=frame_id,
+            kind="sync",
+            direction=DIRECTION_DOWN,
+            frame_role=ROLE_RT_REPLY,
+            wire_bytes=len(rt.reply_content),
+            content_bytes=len(rt.reply_content),
+            started_ms=self.clock_ms,
+            content=rt.reply_content,
+            note=f"roundtrip-reply-{rt.rt_id}",
+            rt_id=rt.rt_id,
+        )
+        self.frames.append(frame)
+        self.active = frame
+        rt.reply_frame_id = frame_id
+        rt.reply_started_ms = self.clock_ms
+        rt.status = RT_STATUS_REPLY_SENDING
 
     def _start_next_frame(self) -> bool:
         """Dispatch the next frame at the current clock.  No ms elapses here."""
         if self.sync_queue:
             job = self.sync_queue.popleft()
-            frame_id = self._new_frame_id()
-            frame = FrameRecord(
-                frame_id=frame_id,
-                kind="sync",
-                wire_bytes=job.wire_bytes,
-                content_bytes=job.wire_bytes,
-                started_ms=self.clock_ms,
-                content=job.content,
-                note=job.note,
-                sync_id=job.sync_id,
-            )
-            job.frame_id = frame_id
-            job.started_ms = self.clock_ms
-            self.frames.append(frame)
-            self.active = frame
+            self._start_sync_job_frame(job)
             return True
 
         if self.image_queue:
@@ -345,43 +601,122 @@ class LinkEngine:
                 job.error = "image_exhausted_without_last_segment"
                 self.image_queue.popleft()
                 return self._start_next_frame()
-
-            seq = job.seq_to_send
-            last = job.offset + take == job.original_bytes
-            raw_header = (seq & _HEADER_SEQ_MASK) | (
-                _HEADER_LAST_MASK if last else 0
-            )
-            header = struct.pack(">H", raw_header)
-            payload = job.content[job.offset : job.offset + take]
-            frame_id = self._new_frame_id()
-            frame = FrameRecord(
-                frame_id=frame_id,
-                kind="image",
-                wire_bytes=SEGMENT_HEADER_BYTES + take,
-                content_bytes=take,
-                started_ms=self.clock_ms,
-                header=header,
-                content=payload,
-                image_id=job.image_id,
-                segment_seq=seq,
-                last_segment=last,
-            )
-            job.offset += take
-            job.seq_to_send += 1
-            job.segments.append(frame)
-            if job.status == "queued":
-                job.status = "transmitting"
-            self.frames.append(frame)
-            self.active = frame
+            self._start_image_segment(job, take)
             return True
 
         return False
 
+    def _start_sync_job_frame(
+        self,
+        job: SyncJob,
+        *,
+        gap_rt: Optional[RoundTripSession] = None,
+        deadline: Optional[int] = None,
+    ) -> FrameRecord:
+        frame_id = self._new_frame_id()
+        is_request = job.rt_id is not None
+        frame = FrameRecord(
+            frame_id=frame_id,
+            kind="sync",
+            direction=DIRECTION_UP,
+            frame_role=ROLE_RT_REQUEST if is_request else ROLE_ONEWAY_SYNC,
+            wire_bytes=job.wire_bytes,
+            content_bytes=job.wire_bytes,
+            started_ms=self.clock_ms,
+            content=job.content,
+            note=job.note,
+            sync_id=job.sync_id,
+            rt_id=job.rt_id,
+        )
+        if gap_rt is not None:
+            frame.gap_rt_id = gap_rt.rt_id
+            frame.gap_deadline_ms = deadline
+            gap_rt.gap_frame_ids.append(frame_id)
+        job.frame_id = frame_id
+        job.started_ms = self.clock_ms
+        if is_request and job.rt_id is not None:
+            rt = self.roundtrips.get(job.rt_id)
+            if rt is not None and rt.status == RT_STATUS_QUEUED:
+                rt.request_frame_id = frame_id
+                rt.request_started_ms = self.clock_ms
+                rt.status = RT_STATUS_REQUEST_SENDING
+        self.frames.append(frame)
+        self.active = frame
+        return frame
+
+    def _start_image_segment(
+        self,
+        job: ImageJob,
+        take: int,
+        *,
+        gap_rt: Optional[RoundTripSession] = None,
+        deadline: Optional[int] = None,
+        shortened: bool = False,
+    ) -> FrameRecord:
+        seq = job.seq_to_send
+        last = job.offset + take == job.original_bytes
+        raw_header = (seq & _HEADER_SEQ_MASK) | (
+            _HEADER_LAST_MASK if last else 0
+        )
+        header = struct.pack(">H", raw_header)
+        payload = job.content[job.offset : job.offset + take]
+        frame_id = self._new_frame_id()
+        frame = FrameRecord(
+            frame_id=frame_id,
+            kind="image",
+            direction=DIRECTION_UP,
+            frame_role=ROLE_IMAGE_SEGMENT,
+            wire_bytes=SEGMENT_HEADER_BYTES + take,
+            content_bytes=take,
+            started_ms=self.clock_ms,
+            header=header,
+            content=payload,
+            image_id=job.image_id,
+            segment_seq=seq,
+            last_segment=last,
+            shortened_for_gap=shortened,
+            gap_rt_id=gap_rt.rt_id if gap_rt is not None else None,
+            gap_deadline_ms=deadline if gap_rt is not None else None,
+        )
+        if gap_rt is not None:
+            gap_rt.gap_frame_ids.append(frame_id)
+        job.offset += take
+        job.seq_to_send += 1
+        job.segments.append(frame)
+        if job.status == "queued":
+            job.status = "transmitting"
+        self.frames.append(frame)
+        self.active = frame
+        return frame
+
     def _complete_frame(self, frame: FrameRecord) -> Optional[ImageJob]:
         if frame.kind == "sync":
-            job = self.sync_jobs.get(frame.sync_id or 0)
-            if job is not None:
-                job.completed_ms = self.clock_ms
+            if frame.sync_id is not None:
+                job = self.sync_jobs.get(frame.sync_id)
+                if job is not None:
+                    job.completed_ms = self.clock_ms
+
+            if frame.frame_role == ROLE_RT_REQUEST and frame.rt_id is not None:
+                rt = self.roundtrips.get(frame.rt_id)
+                if rt is not None and rt.status == RT_STATUS_REQUEST_SENDING:
+                    # Receiver has collected the whole request; preparation
+                    # starts now and ends at an absolute deadline.
+                    rt.status = RT_STATUS_PREPARING
+                    rt.request_first_byte_arrival_ms = frame.first_byte_arrival_ms
+                    rt.request_last_byte_arrival_ms = frame.last_byte_arrival_ms
+                    rt.prepare_started_ms = self.clock_ms
+                    rt.prepare_ends_ms = self.clock_ms + rt.prepare_ms
+            elif frame.frame_role == ROLE_RT_REPLY and frame.rt_id is not None:
+                rt = self.roundtrips.get(frame.rt_id)
+                if rt is not None and rt.status == RT_STATUS_REPLY_SENDING:
+                    rt.status = RT_STATUS_DONE
+                    rt.reply_first_byte_arrival_ms = frame.first_byte_arrival_ms
+                    rt.reply_last_byte_arrival_ms = frame.last_byte_arrival_ms
+                    rt.reply_completed_ms = self.clock_ms
+                    anchor = rt.request_started_ms if rt.request_started_ms is not None else self.clock_ms
+                    rt.rtt_ms = self.clock_ms - anchor
+                    if self.active_rt_id == rt.rt_id:
+                        self.active_rt_id = None
             return None
 
         assert frame.image_id is not None
@@ -423,10 +758,27 @@ class LinkEngine:
             self.image_queue.popleft()
         return job if job.status == "delivered" else None
 
+    def _active_roundtrip(self) -> Optional[RoundTripSession]:
+        if self.active_rt_id is None:
+            return None
+        rt = self.roundtrips.get(self.active_rt_id)
+        if rt is None or rt.status == RT_STATUS_DONE:
+            self.active_rt_id = None
+            return None
+        return rt
+
     def _new_frame_id(self) -> int:
         frame_id = self.next_frame_id
         self.next_frame_id += 1
         return frame_id
+
+    def _frame_by_id(self, frame_id: Optional[int]) -> Optional[FrameRecord]:
+        if frame_id is None:
+            return None
+        for frame in self.frames:
+            if frame.frame_id == frame_id:
+                return frame
+        return None
 
     def estimate_ms_to_deliver(self, image_id: Optional[int] = None) -> int:
         """Exact wire time remaining until the target image is delivered.
@@ -464,13 +816,17 @@ class LinkEngine:
             return self._state_view()
 
     def get_received(
-        self, kind: Optional[str] = None, include_sending: bool = True
+        self,
+        kind: Optional[str] = None,
+        include_sending: bool = True,
+        direction: Optional[str] = None,
     ) -> dict[str, Any]:
         with self._lock:
             frames = [
                 f
                 for f in self.frames
                 if (kind is None or f.kind == kind)
+                and (direction is None or f.direction == direction)
                 and (include_sending or f.completed)
             ]
             return {
@@ -497,9 +853,19 @@ class LinkEngine:
                     return self._frame_view(frame)
             return None
 
+    def get_roundtrips(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._roundtrip_view(rt) for rt in self.roundtrips.values()]
+
+    def get_roundtrip(self, rt_id: int) -> Optional[dict[str, Any]]:
+        with self._lock:
+            rt = self.roundtrips.get(rt_id)
+            return None if rt is None else self._roundtrip_view(rt)
+
     # ------------------------------------------------------------------ views
     def _state_view(self) -> dict[str, Any]:
         completed_frames = sum(1 for f in self.frames if f.completed)
+        active_rt = self._active_roundtrip()
         return {
             "clock_ms": self.clock_ms,
             "bandwidth_bytes_per_ms": BYTES_PER_MS,
@@ -514,6 +880,9 @@ class LinkEngine:
             "in_flight_frame": (
                 self._frame_view(self.active) if self.active is not None else None
             ),
+            "active_roundtrip": (
+                self._roundtrip_view(active_rt) if active_rt is not None else None
+            ),
             "counts": {
                 "images_submitted": len(self.images),
                 "images_delivered": sum(
@@ -525,6 +894,12 @@ class LinkEngine:
                 "sync_frames_submitted": len(self.sync_jobs),
                 "sync_frames_completed": sum(
                     1 for j in self.sync_jobs.values() if j.completed_ms is not None
+                ),
+                "roundtrips_submitted": len(self.roundtrips),
+                "roundtrips_completed": sum(
+                    1
+                    for rt in self.roundtrips.values()
+                    if rt.status == RT_STATUS_DONE
                 ),
                 "frames_started": len(self.frames),
                 "frames_completed": completed_frames,
@@ -538,6 +913,8 @@ class LinkEngine:
         return {
             "frame_id": frame.frame_id,
             "kind": frame.kind,
+            "direction": frame.direction,
+            "frame_role": frame.frame_role,
             "started_ms": frame.started_ms,
             "header_bytes": frame.header_bytes,
             "content_bytes": frame.content_bytes,
@@ -553,6 +930,57 @@ class LinkEngine:
             "header_hex": frame.header.hex() if frame.header else None,
             "note": frame.note,
             "payload_base64": payload_base64,
+            "rt_id": frame.rt_id,
+            "gap_rt_id": frame.gap_rt_id,
+            "shortened_for_gap": frame.shortened_for_gap,
+            "gap_deadline_ms": frame.gap_deadline_ms,
+        }
+
+    def _roundtrip_view(self, rt: RoundTripSession) -> dict[str, Any]:
+        request_frame = self._frame_by_id(rt.request_frame_id)
+        reply_frame = self._frame_by_id(rt.reply_frame_id)
+        gap_frames = [
+            self._frame_view(frame)
+            for fid in rt.gap_frame_ids
+            if (frame := self._frame_by_id(fid)) is not None
+        ]
+        gap_image_segments = [f for f in gap_frames if f["kind"] == "image"]
+        gap_sync_frames = [f for f in gap_frames if f["kind"] == "sync"]
+        return {
+            "roundtrip_id": rt.rt_id,
+            "rt_id": rt.rt_id,
+            "sync_id": rt.sync_id,
+            "mode": "roundtrip",
+            "status": rt.status,
+            "prepare_ms": rt.prepare_ms,
+            "submitted_ms": rt.submitted_ms,
+            "enqueue_order": rt.enqueue_order,
+            "request_frame_id": rt.request_frame_id,
+            "reply_frame_id": rt.reply_frame_id,
+            "request": self._frame_view(request_frame) if request_frame else None,
+            "reply": self._frame_view(reply_frame) if reply_frame else None,
+            "request_wire_bytes": len(rt.request_content),
+            "reply_wire_bytes": len(rt.reply_content),
+            "request_started_ms": rt.request_started_ms,
+            "request_first_byte_arrival_ms": rt.request_first_byte_arrival_ms,
+            "request_last_byte_arrival_ms": rt.request_last_byte_arrival_ms,
+            "prepare_started_ms": rt.prepare_started_ms,
+            "prepare_ends_ms": rt.prepare_ends_ms,
+            "reply_started_ms": rt.reply_started_ms,
+            "reply_first_byte_arrival_ms": rt.reply_first_byte_arrival_ms,
+            "reply_last_byte_arrival_ms": rt.reply_last_byte_arrival_ms,
+            "reply_completed_ms": rt.reply_completed_ms,
+            "rtt_ms": rt.rtt_ms,
+            "rtt_breakdown_ms": {
+                "request_wire_ms": len(rt.request_content),
+                "prepare_ms": rt.prepare_ms,
+                "reply_wire_ms": len(rt.reply_content),
+            },
+            "gap_idle_ms": rt.gap_idle_ms,
+            "gap_frames": gap_frames,
+            "gap_image_segments": gap_image_segments,
+            "gap_sync_frames": gap_sync_frames,
+            "clock_ms": self.clock_ms,
         }
 
     def _queue_position(self, job: ImageJob) -> Optional[int]:
